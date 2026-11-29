@@ -116,6 +116,7 @@ def test_build_context():
     c = ctx()
     assert c["label_map"] == {"Lunch": ("Food", "Food"), "Fuel": ("Transport", "Transport")}
     assert c["counts"] == {"Lunch": 3, "Fuel": 1}
+    assert c["category_budget"] == {"Food": "Food", "Transport": "Transport"}  # `ask` splits excluded
     assert c["merchant_kind"] == {"McDonald’s": "Meal", "Shell": "Fuel"}
     assert c["budgets"][-1] == bot.NO_BUDGET
     assert bot.PENDING not in c["merchants"]
@@ -315,10 +316,10 @@ def test_ask_guesses_money_sent():
         return {"payee": "petrol station"} if "payee" in fmt["properties"] else {"category": "Transport"}
     b.ollama = model
     asyncio.run(b.ask(9, sent("SAM LEE", "SAM LEE", None)))  # a friend who got Lunch before, paid at 20:00
-    assert b.updates == [(9, {"description": "Dinner", "category_name": "Food"})] and asked == []
+    assert b.updates == [(9, {"description": "Dinner", "category_name": "Food", "budget_name": "Food"})] and asked == []
     assert "<@" in b.posts[0] and "guessed Dinner" in b.posts[0] and bot.txn_id(b.posts[0]) == 9
     asyncio.run(b.ask(8, sent("SHELL 24", "SHELL 24", None)))  # new payee: the model says what it is
-    assert b.updates[-1] == (8, {"description": "Fuel", "category_name": "Transport"}) and asked == [["payee"], ["category"]]
+    assert b.updates[-1] == (8, {"description": "Fuel", "category_name": "Transport", "budget_name": "Transport"}) and asked == [["payee"], ["category"]]
 
     async def down(*a):
         raise RuntimeError("Ollama 500")
