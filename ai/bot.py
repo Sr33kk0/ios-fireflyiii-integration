@@ -168,8 +168,11 @@ def build_context(merchants, categories, budgets, splits):
     # a tap still on PENDING has no merchant to teach; `ask`: own flow
     done = [t for t in splits if t["destination_name"] != PENDING and ASK not in tags(t)]
     combos, by_merchant, reviewed = defaultdict(Counter), defaultdict(Counter), defaultdict(Counter)
+    by_category = defaultdict(Counter)
     for t in done:
         combos[t["description"]][(t.get("category_name"), t.get("budget_name"))] += 1
+        if t.get("category_name"):
+            by_category[t["category_name"]][t.get("budget_name")] += 1
         by_merchant[t["destination_name"]][kind(t["description"])] += 1
         if REVIEWED in tags(t):
             reviewed[t["destination_name"]][kind(t["description"])] += 1
@@ -187,6 +190,7 @@ def build_context(merchants, categories, budgets, splits):
         "budgets": budgets + [NO_BUDGET],
         "label_map": {label: c.most_common(1)[0][0] for label, c in combos.items()},
         "counts": {label: sum(c.values()) for label, c in combos.items()},
+        "category_budget": {cat: c.most_common(1)[0][0] for cat, c in by_category.items()},  # for money sent
         "merchant_kind": merchant_kind,
         "seen": set(by_merchant),  # merchants with withdrawal history
         "examples": recent,
@@ -549,7 +553,7 @@ class Bot(discord.Client):
             splits = await self.ask_history()
             name = usual_name(tx, splits)
             if name:
-                f = {"description": name, "category_name": named_labels(splits, tx["type"])[name]}
+                f = await self.named(tx, name)
                 await self.update(group_id, tx["transaction_journal_id"], f)
                 log.info("#%s named from history -> %s", group_id, f)
                 return await self.post(f"🤖 {name} ({f['category_name']}), reply to fix\n" + summary(group_id, tx, None, raw))
@@ -704,19 +708,24 @@ class Bot(discord.Client):
 
     async def named(self, tx, reply):
         """`ask` reply -> description; category as typed (`name / category`), else from a past use of the
-        same name, else the model."""
+        same name, else the model. Money sent also gets the budget its category usually has on taps."""
         name, category = split_reply(reply)
         labels = named_labels(await self.ask_history(), tx["type"])
         known = match_name(name, labels)
+        ctx = await self.context()
         if category:  # the owner's word beats history; a new name becomes a new Firefly category
-            category = match_name(category, (await self.context())["categories"]) or category
-            return {"description": known or name, "category_name": None if norm(category) == NO_BUDGET else category}
-        if known:  # history beats the model
-            return {"description": known, "category_name": labels[known]}
-        categories = (await self.context())["categories"] + [NO_BUDGET]  # "(none)": better blank than wrong
-        result = await self.ollama(named_prompt(tx, name, labels), {
-            "type": "object", "properties": {"category": {"type": "string", "enum": categories}}, "required": ["category"]})
-        return {"description": name, "category_name": None if result["category"] == NO_BUDGET else result["category"]}
+            category = match_name(category, ctx["categories"]) or category
+            f = {"description": known or name, "category_name": None if norm(category) == NO_BUDGET else category}
+        elif known:  # history beats the model
+            f = {"description": known, "category_name": labels[known]}
+        else:
+            categories = ctx["categories"] + [NO_BUDGET]  # "(none)": better blank than wrong
+            result = await self.ollama(named_prompt(tx, name, labels), {
+                "type": "object", "properties": {"category": {"type": "string", "enum": categories}}, "required": ["category"]})
+            f = {"description": name, "category_name": None if result["category"] == NO_BUDGET else result["category"]}
+        if tx["type"] == "withdrawal":  # Firefly budgets only spending
+            f["budget_name"] = ctx["category_budget"].get(f["category_name"])
+        return f
 
     async def on_message(self, msg):
         ref = msg.reference
