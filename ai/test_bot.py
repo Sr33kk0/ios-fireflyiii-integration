@@ -497,6 +497,33 @@ def test_pair_merges_halves():
     assert b.merged == {4, 5} and b.posts == []
 
 
+def test_own_twin():
+    sent, got = own_halves()
+    later = lambda s, **kw: {**sent, "date": f"2026-10-10T13:10:{s:02d}+00:00", **kw}
+    assert bot.own_twin(4, sent, {3: later(1)}, [])  # earlier copy, a second apart
+    assert not bot.own_twin(3, later(1), {4: sent}, [])  # the earlier copy is the one kept
+    assert bot.own_twin(4, sent, {}, [later(1)])  # its copy was merged already
+    assert not bot.own_twin(4, sent, {3: later(30)}, [])  # 30s apart: two transfers
+    assert not bot.own_twin(4, sent, {3: later(1, amount="13.00")}, [])
+    assert not bot.own_twin(4, sent, {3: later(1, source_id="2")}, [])  # from another account
+    assert not bot.own_twin(4, sent, {3: later(1, notes="raw: other text | card: x")}, [])
+    assert not bot.own_twin(4, sent, {5: got}, [])  # the other half is no copy
+
+
+def test_pair_drops_second_copy():
+    """Today's bug: one notification booked twice made one transfer plus a lone half pinged for nothing."""
+    sent, got = own_halves()
+    with patch.object(bot, "OWNER_NAME", "ME"):
+        b = Stub(firefly={"/transactions": [group(3, sent), group(5, got)]})
+        asyncio.run(b.pair(4, sent))  # copy of #3, live
+        assert b.requests == [("DELETE", "/transactions/4", None)] and 4 in b.merged and "<@" not in b.posts[0]
+        b = Stub(firefly={"/transactions": [group(5, got)]})
+        asyncio.run(b.pair(3, sent))  # merges, then its copy #4 arrives
+        b.firefly = {}
+        asyncio.run(b.pair(4, sent))
+        assert b.requests[-1] == ("DELETE", "/transactions/4", None) and b.merged == {3, 4, 5}
+
+
 def test_pair_pings_lone_half():
     sent, _ = own_halves()
     with patch.object(bot, "OWNER_NAME", "ME"), patch.object(bot, "PAIR_WAIT", 0):

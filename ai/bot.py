@@ -47,6 +47,7 @@ NO_BUDGET = "(none)"
 CACHE_SECONDS = 3600
 PAIR_WINDOW = timedelta(minutes=2)  # max gap between the sent and received notification of one own transfer
 PAIR_WAIT = 150  # seconds a half waits for its other half before it is pinged: PAIR_WINDOW + slack for its webhook
+DUP_GAP = timedelta(seconds=10)  # max gap between two copies of one notification: the phone ran its automation twice
 USUAL_MIN = 3  # uses of one name before a party gets it without asking (or a merchant its label, unreviewed)
 RAW_CUTOFF = 0.85  # tuning knob: how alike two raw strings (digits, punctuation dropped) must be to be one shop
 MERCHANTS_SHOWN = 40  # merchants in the classify prompt: the ones most like the raw string
@@ -235,6 +236,17 @@ def own_partner(tx, candidates):
     return min(hits, key=lambda h: gap(h[1]), default=None)
 
 
+def own_twin(group_id, tx, live, booked):
+    """Is own-transfer half `tx` a second copy of one notification? Yes when an earlier half among {group_id: split}
+    `live`, or one already merged (`booked`), has its type, accounts, amount and text, DUP_GAP apart at most."""
+    at = datetime.fromisoformat(tx["date"])
+    ends = lambda t: (str(t.get("source_id")), str(t.get("destination_id")))
+    same = lambda c: (c["type"] == tx["type"] and ends(c) == ends(tx) and parse_raw(c) == parse_raw(tx)
+                      and abs(float(c["amount"]) - float(tx["amount"])) < 0.005
+                      and abs(datetime.fromisoformat(c["date"]) - at) <= DUP_GAP)
+    return any(gid < group_id and same(c) for gid, c in live.items()) or any(map(same, booked))
+
+
 def own_ends(tx, account):
     """Lone own-transfer half + the (id, name) asset account replacing OWNER_NAME -> (source, destination)."""
     if tx["type"] == "withdrawal":
@@ -410,6 +422,8 @@ class Bot(discord.Client):
         super().__init__(intents=intents)
         self.ctx, self.ctx_at, self.tasks = None, 0.0, set()
         self.pairing, self.merged = asyncio.Lock(), set()  # own transfers: one pairing at a time, merged group ids
+        # ponytail: merged halves kept in memory (2 per own transfer) to spot a late copy; a restart forgets them
+        self.booked = []
 
     def spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -566,11 +580,16 @@ class Bot(discord.Client):
         try:
             async with self.pairing:  # both webhooks arrive together: don't let each merge the other
                 d = datetime.fromisoformat(tx["date"]).date()
-                groups = await self.ff_all("/transactions", {
-                    "type": "deposit" if tx["type"] == "withdrawal" else "withdrawal",
+                groups = await self.ff_all("/transactions", {  # all types: the other half, or a copy of this one
                     "start": (d - timedelta(days=1)).isoformat(), "end": (d + timedelta(days=1)).isoformat()})
-                hit = own_partner(tx, {int(g["id"]): g["attributes"]["transactions"][0]
-                                       for g in groups if len(g["attributes"]["transactions"]) == 1})
+                live = {int(g["id"]): g["attributes"]["transactions"][0]
+                        for g in groups if len(g["attributes"]["transactions"]) == 1}
+                if own_twin(group_id, tx, live, self.booked):  # one notification booked twice: drop this copy
+                    await self.ff("DELETE", f"/transactions/{group_id}")
+                    self.merged.add(group_id)
+                    log.info("#%s deleted: second copy of one notification", group_id)
+                    return await self.post(f"🗑️ deleted a duplicate: the phone booked \"{parse_raw(tx)}\" twice")
+                hit = own_partner(tx, live)
                 if hit:
                     return await self.merge(group_id, tx, *hit)
             # ponytail: in-memory wait; a restart inside it is caught by the startup sweep
@@ -588,6 +607,7 @@ class Bot(discord.Client):
         w, d = (tx, other) if tx["type"] == "withdrawal" else (other, tx)
         await self.transfer((group_id, other_id), w, (w["source_id"], w["source_name"]),
                             (d["destination_id"], d["destination_name"]), f"sent: {parse_raw(w)}\nreceived: {parse_raw(d)}")
+        self.booked += [tx, other]
 
     async def relink(self, group_id, tx, reply):
         """Reply to a lone own-transfer half: the named asset account replaces OWNER_NAME. -> (source, destination)"""
