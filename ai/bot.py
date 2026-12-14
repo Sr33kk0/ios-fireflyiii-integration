@@ -122,7 +122,7 @@ def foreign_paid(tx):
 
 def is_unprocessed(tx):
     """A tap nothing has labelled yet: still on PENDING, no category. A category alone is no marker: a label can
-    map to none, and a reply to a failed tap can name the label but leave the merchant pending."""
+    map to none."""
     return TAG in (tx.get("tags") or []) and tx["destination_name"] == PENDING and not tx.get("category_name")
 
 
@@ -583,11 +583,17 @@ class Bot(discord.Client):
         behind OWNER_NAME."""
         try:
             async with self.pairing:  # both webhooks arrive together: don't let each merge the other
+                if group_id in self.merged:  # its other half merged it while this task waited for the lock
+                    return
                 d = datetime.fromisoformat(tx["date"]).date()
                 groups = await self.ff_all("/transactions", {  # all types: the other half, or a copy of this one
                     "start": (d - timedelta(days=1)).isoformat(), "end": (d + timedelta(days=1)).isoformat()})
                 live = {int(g["id"]): g["attributes"]["transactions"][0]
                         for g in groups if len(g["attributes"]["transactions"]) == 1}
+                # act on what Firefly holds now, not the webhook's copy: a replay after a restart may name a deleted half
+                tx = live.get(group_id)
+                if tx is None or not is_own(tx):
+                    return log.info("#%s skipped: no live own-transfer half", group_id)
                 if own_twin(group_id, tx, live, self.booked):  # one notification booked twice: drop this copy
                     await self.ff("DELETE", f"/transactions/{group_id}")
                     self.merged.add(group_id)
@@ -750,6 +756,8 @@ class Bot(discord.Client):
                 await msg.add_reaction("✅")
                 return log.info("#%s named by reply %r -> %s", group_id, msg.content, f)
             raw, ctx = parse_raw(tx), await self.context()
+            if is_unprocessed(tx):  # classify or its update failed: correct the labelling it should have had,
+                tx = {**tx, **(await self.label(tx, raw, ctx))[0]}  # not the raw description on PENDING
             patch = direct_patch(msg.content, ctx) or await self.ollama(
                 correct_prompt(tx, raw, msg.content, ctx), schema(ctx, correction=True))
             f = apply_correction(tx, patch, ctx)

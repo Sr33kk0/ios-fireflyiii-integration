@@ -489,13 +489,19 @@ def transfer_post(notes):
 
 def test_pair_merges_halves():
     sent, got = own_halves()
-    b = Stub(firefly={"/transactions": [group(5, got)]})
+    b = Stub(firefly={"/transactions": [group(4, sent), group(5, got)]})
     with patch.object(bot, "OWNER_NAME", "ME"):
         asyncio.run(b.pair(4, sent))
-    # transfer first, then the halves: a failed delete leaves a duplicate, never a gap
-    assert b.requests == [transfer_post("sent: ME\nreceived: ME"),
-                          ("DELETE", "/transactions/4", None), ("DELETE", "/transactions/5", None)]
-    assert b.merged == {4, 5} and b.posts == []
+        # transfer first, then the halves: a failed delete leaves a duplicate, never a gap
+        assert b.requests == [transfer_post("sent: ME\nreceived: ME"),
+                              ("DELETE", "/transactions/4", None), ("DELETE", "/transactions/5", None)]
+        assert b.merged == {4, 5} and b.posts == []
+        b.firefly = {}  # both halves deleted, then #5's webhook task gets the lock with its stale copy
+        asyncio.run(b.pair(5, got))
+        assert len(b.requests) == 3 and b.posts == []  # no second DELETE, no failed-pairing ping
+        b = Stub(firefly={"/transactions": [group(6, sent)]})  # restart: #5 replayed, a new same-amount send live
+        asyncio.run(b.pair(5, got))
+        assert b.requests == [] and b.posts == []
 
 
 def test_own_twin():
@@ -515,12 +521,12 @@ def test_pair_drops_second_copy():
     """Today's bug: one notification booked twice made one transfer plus a lone half pinged for nothing."""
     sent, got = own_halves()
     with patch.object(bot, "OWNER_NAME", "ME"):
-        b = Stub(firefly={"/transactions": [group(3, sent), group(5, got)]})
+        b = Stub(firefly={"/transactions": [group(3, sent), group(4, sent), group(5, got)]})
         asyncio.run(b.pair(4, sent))  # copy of #3, live
         assert b.requests == [("DELETE", "/transactions/4", None)] and 4 in b.merged and "<@" not in b.posts[0]
-        b = Stub(firefly={"/transactions": [group(5, got)]})
+        b = Stub(firefly={"/transactions": [group(3, sent), group(5, got)]})
         asyncio.run(b.pair(3, sent))  # merges, then its copy #4 arrives
-        b.firefly = {}
+        b.firefly = {"/transactions": [group(4, sent)]}
         asyncio.run(b.pair(4, sent))
         assert b.requests[-1] == ("DELETE", "/transactions/4", None) and b.merged == {3, 4, 5}
 
@@ -528,7 +534,7 @@ def test_pair_drops_second_copy():
 def test_pair_pings_lone_half():
     sent, _ = own_halves()
     with patch.object(bot, "OWNER_NAME", "ME"), patch.object(bot, "PAIR_WAIT", 0):
-        b = Stub()
+        b = Stub(firefly={"/transactions": [group(4, sent)]})
         asyncio.run(b.pair(4, sent))
         assert b.requests == [] and "<@" in b.posts[0] and bot.txn_id(b.posts[0]) == 4
         b = Stub()
@@ -699,6 +705,29 @@ def test_reply_direct_skips_model():
     asyncio.run(b.on_message(msg))
     assert b.updates == [(6, {"description": "Lunch", "destination_name": "Subway", "category_name": "Food",
                               "budget_name": "Food", "tags": ["applepay", "reviewed"]})] and done[-1] == "✅"
+
+
+def test_reply_to_failed_tap_labels_first():
+    """A reply to a tap classify failed on corrects a full labelling, never the raw description on PENDING."""
+    failed = tx("DOWNTOWN BURGER BAR", dest=bot.PENDING, tags=["applepay"], notes="raw: DOWNTOWN BURGER BAR | card: My Visa")
+    b = Stub(firefly={"/transactions/6": {"data": {"attributes": {"transactions": [failed]}}}})
+    b.ctx, b.ctx_at = ctx(), time.monotonic()
+
+    async def model(*a):
+        return {"shop": "burger bar", "merchant": "Downtown Burger Bar", "description": "Meal",
+                "category": "Food", "budget": "Food", "confidence": 0.9}
+    b.ollama = model
+    msg, done = owner_reply("subway", bot.summary(6, failed, None, "DOWNTOWN BURGER BAR"))
+    asyncio.run(b.on_message(msg))
+    assert b.updates == [(6, {"description": "Lunch", "destination_name": "Subway", "category_name": "Food",
+                              "budget_name": "Food", "tags": ["applepay", "reviewed"]})] and done[-1] == "✅"
+
+    async def down(*a):
+        raise RuntimeError("Ollama down")
+    b.ollama, b.updates = down, []
+    msg, done = owner_reply("lunch", bot.summary(6, failed, None, "DOWNTOWN BURGER BAR"))
+    asyncio.run(b.on_message(msg))
+    assert b.updates == [] and done[-1].startswith("❌")  # nothing booked; the sweep labels it, reply again
 
 
 def test_ollama_retries_once():
